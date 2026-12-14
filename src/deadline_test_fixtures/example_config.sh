@@ -72,7 +72,7 @@ export WORKER_AGENT_REQUIREMENT_SPECIFIER
 # Local macOS worker: the path of an interpreter already on the host
 # EC2 Windows worker: a CPython version, "3.14.10" or "3.14" for the newest 3.14 release with a
 #   Windows installer; userdata installs it from python.org and verifies its hash
-# Defaults to the system python3 (3.9) on AL2023 and macOS, and 3.13.15 on Windows
+# Defaults to the system python3 (3.9) on AL2023 and macOS, and 3.13.17 on Windows
 # The Docker worker ignores it
 export WORKER_PYTHON
     

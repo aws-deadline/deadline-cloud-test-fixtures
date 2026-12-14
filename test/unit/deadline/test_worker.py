@@ -1386,10 +1386,10 @@ class TestSessionRuntimePassthrough:
     ) -> None:
         userdata = windows_worker.userdata(None)
 
-        assert "https://www.python.org/ftp/python/3.13.15/python-3.13.15-amd64.exe" in userdata
+        assert "https://www.python.org/ftp/python/3.13.17/python-3.13.17-amd64.exe" in userdata
         assert '-Algorithm "SHA256"' in userdata
         assert (
-            '$expectedHash="edec09c4853aeae9ac36efb8c9f95b6b8e2fee65eee56d9767a8b7c69c574403"'
+            '$expectedHash="5da012101ba2e17113a9a1cd901e9ce1441086f2b7ecb5de06ec94163899a190"'
             in userdata
         )
 
@@ -1409,7 +1409,7 @@ class TestSessionRuntimePassthrough:
             '$expectedHash="92480239264744fe0386a1bd8275786fefa126e3129e56a68e22b52c73329965"'
             in userdata
         )
-        assert "3.13.15" not in userdata
+        assert "3.13.17" not in userdata
 
     @pytest.mark.parametrize(
         "selected", ["3.10.11", "3.11.9", "3.12.10", "3.13.17", "3.14.10", "3.15.2"]

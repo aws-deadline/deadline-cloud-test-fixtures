@@ -257,7 +257,7 @@ class DeadlineWorkerConfiguration:
 
     worker_python: str | None = None
     """Python that runs the worker agent. None keeps each worker's default: the system python3
-    (3.9) on AL2023 and macOS, and CPython 3.13.15 on Windows. On the EC2 Linux worker this is an
+    (3.9) on AL2023 and macOS, and CPython 3.13.17 on Windows. On the EC2 Linux worker this is an
     AL2023 package name such as "python3.14", which userdata installs before building the venv. On
     LocalMacWorker it is an interpreter already on the host. On WindowsInstanceBuildWorker it is a
     CPython version, "3.14.10" for that release or "3.14" for the newest 3.14 release with a
@@ -944,7 +944,7 @@ class WindowsInstanceBuildWorker(WindowsInstanceWorkerBase):
     Any commands must be written in Powershell.
     """
 
-    DEFAULT_PYTHON_VERSION: ClassVar[str] = "3.13.15"
+    DEFAULT_PYTHON_VERSION: ClassVar[str] = "3.13.17"
 
     # Reviewed SHA256s of python.org Windows installers. These versions install without asking
     # python.org for the hash; any other version takes the hash python.org's API publishes, which
