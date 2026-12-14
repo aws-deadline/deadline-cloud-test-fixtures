@@ -1,4 +1,8 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+
+from __future__ import annotations
+
+import dataclasses
 import json
 import os
 import pathlib
@@ -25,6 +29,7 @@ from deadline_test_fixtures import (
     S3Object,
     WindowsInstanceBuildWorker,
 )
+from deadline_test_fixtures import util as util_mod
 from deadline_test_fixtures.deadline import worker as mod
 
 
@@ -197,6 +202,38 @@ class TestPosixInstanceBuildWorker:
         mock_launch_instance.assert_called_once_with(s3_files=s3_files)
         mock_setup_worker_agent.assert_called_once()
         mock_wait_until_userdata_finishes.assert_called_once()
+
+    def test_userdata_builds_venv_with_system_python_by_default(
+        self, worker: PosixInstanceBuildWorker
+    ) -> None:
+        userdata = worker.userdata(None)
+
+        assert "\npython3 -m venv /opt/deadline/worker\n" in userdata
+        assert "dnf install" not in userdata
+
+    def test_userdata_installs_selected_python_before_building_venv(
+        self, worker: PosixInstanceBuildWorker
+    ) -> None:
+        worker.configuration = dataclasses.replace(worker.configuration, worker_python="python3.11")
+
+        lines = worker.userdata(None).splitlines()
+
+        install = lines.index("dnf install -y python3.11")
+        venv = lines.index("python3.11 -m venv /opt/deadline/worker")
+        assert install < venv
+        assert "python3 -m venv /opt/deadline/worker" not in lines
+
+    @pytest.mark.parametrize(
+        "selected",
+        ["python3", "/usr/bin/python3.11", "python3.11; touch /tmp/x", "python3.11 python3.12"],
+    )
+    def test_userdata_rejects_python_that_is_not_an_al2023_package(
+        self, worker: PosixInstanceBuildWorker, selected: str
+    ) -> None:
+        worker.configuration = dataclasses.replace(worker.configuration, worker_python=selected)
+
+        with pytest.raises(ValueError, match="AL2023 Python package"):
+            worker.userdata(None)
 
     @patch.object(mod, "open", mock_open(read_data=b"mock data"))
     def test_start_userdata_successful(self, worker: PosixInstanceBuildWorker) -> None:
@@ -402,6 +439,434 @@ class TestPosixInstanceBuildWorker:
         instance = TestPosixInstanceBuildWorker.describe_instance(instance_id)
         assert instance["State"]["Name"] == "terminated"
         assert worker.instance_id is None
+
+    @pytest.fixture
+    def non_autoscaling_worker(
+        self, worker: PosixInstanceBuildWorker, worker_config: DeadlineWorkerConfiguration
+    ) -> PosixInstanceBuildWorker:
+        worker.configuration = dataclasses.replace(
+            worker_config,
+            fleet=dataclasses.replace(worker_config.fleet, autoscaling=False),
+        )
+        worker.worker_id = "worker-7c3377ec9eba444bb51cc7da18463081"
+        worker.instance_id = "i-0123456789abcdef0"
+        return worker
+
+    @staticmethod
+    def conflict_error(
+        operation_name: str, reason: str | None = "CONCURRENT_MODIFICATION"
+    ) -> ClientError:
+        response: dict[str, Any] = {
+            "Error": {"Code": "ConflictException", "Message": "Worker is in a conflicting state"}
+        }
+        if reason is not None:
+            response["reason"] = reason
+        return ClientError(response, operation_name)  # type: ignore[arg-type]
+
+    @staticmethod
+    def client_error(code: str, operation_name: str) -> ClientError:
+        return ClientError({"Error": {"Code": code, "Message": "Request failed"}}, operation_name)
+
+    def test_stop_graceful_stop_deletes_worker(
+        self, non_autoscaling_worker: PosixInstanceBuildWorker
+    ) -> None:
+        # GIVEN
+        worker = non_autoscaling_worker
+        instance_id = worker.instance_id
+        with (
+            patch.object(worker.ec2_client, "terminate_instances") as mock_terminate,
+            patch.object(
+                worker.deadline_client, "get_worker", return_value={"status": "STOPPED"}
+            ) as mock_get_worker,
+            patch.object(worker.deadline_client, "update_worker") as mock_update_worker,
+            patch.object(worker.deadline_client, "delete_worker") as mock_delete_worker,
+        ):
+            # WHEN
+            worker.stop()
+
+        # THEN
+        mock_terminate.assert_called_once_with(InstanceIds=[instance_id])
+        assert worker.instance_id is None
+        mock_get_worker.assert_called_once()
+        mock_update_worker.assert_not_called()
+        mock_delete_worker.assert_called_once()
+
+    def test_stop_raises_when_update_worker_conflicts(
+        self, non_autoscaling_worker: PosixInstanceBuildWorker
+    ) -> None:
+        # GIVEN
+        worker = non_autoscaling_worker
+        instance_id = worker.instance_id
+        conflict = self.conflict_error("UpdateWorker")
+        with (
+            patch.object(worker.ec2_client, "terminate_instances") as mock_terminate,
+            patch.object(
+                worker.deadline_client, "get_worker", return_value={"status": "NOT_RESPONDING"}
+            ) as mock_get_worker,
+            patch.object(
+                worker.deadline_client, "update_worker", side_effect=[conflict] * 20
+            ) as mock_update_worker,
+            patch.object(worker.deadline_client, "delete_worker") as mock_delete_worker,
+            patch.object(mod.time, "sleep"),
+            patch.object(util_mod, "sleep"),
+            # WHEN
+            pytest.raises(ClientError) as raised,
+        ):
+            worker.stop()
+
+        # THEN
+        assert raised.value is conflict
+        mock_terminate.assert_called_once_with(InstanceIds=[instance_id])
+        assert worker.instance_id is None
+        assert mock_get_worker.call_count == 25
+        assert mock_update_worker.call_count == 20
+        mock_delete_worker.assert_not_called()
+
+    def test_stop_retry_after_delete_worker_failure_skips_termination(
+        self, non_autoscaling_worker: PosixInstanceBuildWorker
+    ) -> None:
+        # GIVEN
+        worker = non_autoscaling_worker
+        instance_id = worker.instance_id
+        with (
+            patch.object(worker.ec2_client, "terminate_instances") as mock_terminate,
+            patch.object(
+                worker.deadline_client, "get_worker", return_value={"status": "NOT_RESPONDING"}
+            ) as mock_get_worker,
+            patch.object(worker.deadline_client, "update_worker") as mock_update_worker,
+            patch.object(
+                worker.deadline_client,
+                "delete_worker",
+                side_effect=[self.client_error("AccessDeniedException", "DeleteWorker"), {}],
+            ) as mock_delete_worker,
+            patch.object(mod.time, "sleep") as mock_sleep,
+        ):
+            with pytest.raises(ClientError):
+                worker.stop()
+            mock_get_worker.reset_mock()
+            mock_update_worker.reset_mock()
+            mock_sleep.reset_mock()
+
+            # WHEN
+            worker.stop()
+
+        # THEN
+        mock_terminate.assert_called_once_with(InstanceIds=[instance_id])
+        mock_get_worker.assert_called_once()
+        # The retry must not wait between status checks.
+        assert all(call.args == (0,) for call in mock_sleep.call_args_list)
+        mock_update_worker.assert_called_once_with(
+            farmId=worker.configuration.farm_id,
+            fleetId=worker.configuration.fleet.id,
+            workerId=worker.worker_id,
+            status="STOPPED",
+        )
+        assert mock_delete_worker.call_count == 2
+        mock_delete_worker.assert_called_with(
+            farmId=worker.configuration.farm_id,
+            fleetId=worker.configuration.fleet.id,
+            workerId=worker.worker_id,
+        )
+
+    def test_stop_retries_delete_once_when_worker_not_deletable_and_already_stopped(
+        self, non_autoscaling_worker: PosixInstanceBuildWorker
+    ) -> None:
+        # GIVEN
+        worker = non_autoscaling_worker
+        instance_id = worker.instance_id
+        with (
+            patch.object(worker.ec2_client, "terminate_instances") as mock_terminate,
+            patch.object(
+                worker.deadline_client, "get_worker", return_value={"status": "STOPPED"}
+            ) as mock_get_worker,
+            patch.object(worker.deadline_client, "update_worker") as mock_update_worker,
+            patch.object(
+                worker.deadline_client,
+                "delete_worker",
+                side_effect=[self.conflict_error("DeleteWorker", reason="STATUS_CONFLICT"), {}],
+            ) as mock_delete_worker,
+        ):
+            # WHEN
+            worker.stop()
+
+        # THEN
+        mock_terminate.assert_called_once_with(InstanceIds=[instance_id])
+        # Once while waiting for STOPPED, once when re-checking before the second delete.
+        assert mock_get_worker.call_count == 2
+        mock_update_worker.assert_not_called()
+        assert mock_delete_worker.call_count == 2
+        mock_delete_worker.assert_called_with(
+            farmId=worker.configuration.farm_id,
+            fleetId=worker.configuration.fleet.id,
+            workerId=worker.worker_id,
+        )
+
+    def test_set_stopped_status_retries_concurrent_modification(
+        self, non_autoscaling_worker: PosixInstanceBuildWorker
+    ) -> None:
+        # GIVEN
+        worker = non_autoscaling_worker
+        conflict = self.conflict_error("UpdateWorker")
+        with (
+            patch.object(
+                worker.deadline_client, "update_worker", side_effect=[conflict, conflict, {}]
+            ) as mock_update_worker,
+            patch.object(util_mod, "sleep") as mock_util_sleep,
+        ):
+            # WHEN
+            worker.set_stopped_status()
+
+        # THEN
+        assert mock_update_worker.call_count == 3
+        assert mock_util_sleep.call_count == 2
+        for sleep_call in mock_util_sleep.call_args_list:
+            assert 30 <= sleep_call.args[0] <= 36
+
+    def test_set_stopped_status_gives_up_after_budget(
+        self, non_autoscaling_worker: PosixInstanceBuildWorker
+    ) -> None:
+        # GIVEN
+        worker = non_autoscaling_worker
+        conflict = self.conflict_error("UpdateWorker")
+        with (
+            patch.object(
+                worker.deadline_client, "update_worker", side_effect=[conflict] * 20
+            ) as mock_update_worker,
+            patch.object(util_mod, "sleep"),
+            # WHEN
+            pytest.raises(ClientError) as raised,
+        ):
+            worker.set_stopped_status()
+
+        # THEN
+        assert raised.value is conflict
+        assert mock_update_worker.call_count == 20
+
+    def test_set_stopped_status_succeeds_on_last_attempt(
+        self, non_autoscaling_worker: PosixInstanceBuildWorker
+    ) -> None:
+        # GIVEN
+        worker = non_autoscaling_worker
+        conflict = self.conflict_error("UpdateWorker")
+        with (
+            patch.object(
+                worker.deadline_client, "update_worker", side_effect=[conflict] * 19 + [{}]
+            ) as mock_update_worker,
+            patch.object(util_mod, "sleep") as mock_util_sleep,
+        ):
+            # WHEN
+            worker.set_stopped_status()
+
+        # THEN
+        assert mock_update_worker.call_count == 20
+        assert mock_util_sleep.call_count == 19
+        for sleep_call in mock_util_sleep.call_args_list:
+            assert 30 <= sleep_call.args[0] <= 36
+
+    def test_set_stopped_status_does_not_retry_status_conflict(
+        self, non_autoscaling_worker: PosixInstanceBuildWorker
+    ) -> None:
+        # GIVEN
+        worker = non_autoscaling_worker
+        conflict = self.conflict_error("UpdateWorker", reason="STATUS_CONFLICT")
+        with (
+            patch.object(
+                worker.deadline_client, "update_worker", side_effect=conflict
+            ) as mock_update_worker,
+            patch.object(util_mod, "sleep") as mock_util_sleep,
+            # WHEN
+            pytest.raises(ClientError) as raised,
+        ):
+            worker.set_stopped_status()
+
+        # THEN
+        assert raised.value is conflict
+        mock_update_worker.assert_called_once()
+        mock_util_sleep.assert_not_called()
+
+    def test_set_stopped_status_does_not_retry_conflict_without_reason(
+        self, non_autoscaling_worker: PosixInstanceBuildWorker
+    ) -> None:
+        # GIVEN
+        worker = non_autoscaling_worker
+        conflict = self.conflict_error("UpdateWorker", reason=None)
+        with (
+            patch.object(
+                worker.deadline_client, "update_worker", side_effect=conflict
+            ) as mock_update_worker,
+            patch.object(util_mod, "sleep") as mock_util_sleep,
+            # WHEN
+            pytest.raises(ClientError) as raised,
+        ):
+            worker.set_stopped_status()
+
+        # THEN
+        assert raised.value is conflict
+        mock_update_worker.assert_called_once()
+        mock_util_sleep.assert_not_called()
+
+    def test_delete_retries_once_when_worker_not_deletable_and_not_stopped(
+        self, non_autoscaling_worker: PosixInstanceBuildWorker
+    ) -> None:
+        # GIVEN
+        worker = non_autoscaling_worker
+        with (
+            patch.object(
+                worker.deadline_client, "get_worker", return_value={"status": "NOT_RESPONDING"}
+            ),
+            patch.object(worker.deadline_client, "update_worker") as mock_update_worker,
+            patch.object(
+                worker.deadline_client,
+                "delete_worker",
+                side_effect=[self.conflict_error("DeleteWorker", reason="STATUS_CONFLICT"), {}],
+            ) as mock_delete_worker,
+        ):
+            # WHEN
+            worker.delete()
+
+        # THEN
+        mock_update_worker.assert_called_once_with(
+            farmId=worker.configuration.farm_id,
+            fleetId=worker.configuration.fleet.id,
+            workerId=worker.worker_id,
+            status="STOPPED",
+        )
+        assert mock_delete_worker.call_count == 2
+        mock_delete_worker.assert_called_with(
+            farmId=worker.configuration.farm_id,
+            fleetId=worker.configuration.fleet.id,
+            workerId=worker.worker_id,
+        )
+
+    def test_delete_raises_when_worker_still_not_deletable(
+        self, non_autoscaling_worker: PosixInstanceBuildWorker
+    ) -> None:
+        # GIVEN
+        worker = non_autoscaling_worker
+        conflict = self.conflict_error("DeleteWorker", reason="STATUS_CONFLICT")
+        with (
+            patch.object(worker.deadline_client, "get_worker", return_value={"status": "STOPPED"}),
+            patch.object(worker.deadline_client, "update_worker") as mock_update_worker,
+            patch.object(
+                worker.deadline_client, "delete_worker", side_effect=[conflict, conflict]
+            ) as mock_delete_worker,
+            # WHEN
+            pytest.raises(ClientError) as raised,
+        ):
+            worker.delete()
+
+        # THEN
+        assert raised.value is conflict
+        assert mock_delete_worker.call_count == 2
+        mock_update_worker.assert_not_called()
+
+    def test_delete_recovers_when_status_changed_during_delete(
+        self, non_autoscaling_worker: PosixInstanceBuildWorker
+    ) -> None:
+        # GIVEN
+        worker = non_autoscaling_worker
+        with (
+            patch.object(
+                worker.deadline_client, "get_worker", return_value={"status": "STARTED"}
+            ) as mock_get_worker,
+            patch.object(worker.deadline_client, "update_worker") as mock_update_worker,
+            patch.object(
+                worker.deadline_client,
+                "delete_worker",
+                side_effect=[self.conflict_error("DeleteWorker"), {}],
+            ) as mock_delete_worker,
+            patch.object(mod.time, "sleep"),
+            patch.object(util_mod, "sleep") as mock_util_sleep,
+        ):
+            # WHEN
+            worker.delete()
+
+        # THEN
+        mock_get_worker.assert_called_once()
+        mock_update_worker.assert_called_once_with(
+            farmId=worker.configuration.farm_id,
+            fleetId=worker.configuration.fleet.id,
+            workerId=worker.worker_id,
+            status="STOPPED",
+        )
+        assert mock_delete_worker.call_count == 2
+        mock_delete_worker.assert_called_with(
+            farmId=worker.configuration.farm_id,
+            fleetId=worker.configuration.fleet.id,
+            workerId=worker.worker_id,
+        )
+        mock_util_sleep.assert_not_called()
+
+    def test_delete_raises_when_second_delete_fails_after_recovery(
+        self, non_autoscaling_worker: PosixInstanceBuildWorker
+    ) -> None:
+        # GIVEN
+        worker = non_autoscaling_worker
+        first = self.conflict_error("DeleteWorker")
+        second = self.conflict_error("DeleteWorker")
+        with (
+            patch.object(worker.deadline_client, "get_worker", return_value={"status": "STOPPED"}),
+            patch.object(worker.deadline_client, "update_worker") as mock_update_worker,
+            patch.object(
+                worker.deadline_client, "delete_worker", side_effect=[first, second]
+            ) as mock_delete_worker,
+            # WHEN
+            pytest.raises(ClientError) as raised,
+        ):
+            worker.delete()
+
+        # THEN
+        assert raised.value is second
+        mock_update_worker.assert_not_called()
+        assert mock_delete_worker.call_count == 2
+
+    def test_delete_does_not_retry_when_forcing_stopped_fails(
+        self, non_autoscaling_worker: PosixInstanceBuildWorker
+    ) -> None:
+        # GIVEN
+        worker = non_autoscaling_worker
+        update_error = self.conflict_error("UpdateWorker", reason="STATUS_CONFLICT")
+        with (
+            patch.object(
+                worker.deadline_client, "get_worker", return_value={"status": "NOT_RESPONDING"}
+            ),
+            patch.object(worker.deadline_client, "update_worker", side_effect=update_error),
+            patch.object(
+                worker.deadline_client,
+                "delete_worker",
+                side_effect=self.conflict_error("DeleteWorker", reason="STATUS_CONFLICT"),
+            ) as mock_delete_worker,
+            patch.object(util_mod, "sleep"),
+            # WHEN
+            pytest.raises(ClientError) as raised,
+        ):
+            worker.delete()
+
+        # THEN
+        assert raised.value is update_error
+        assert mock_delete_worker.call_count == 1
+
+    def test_stop_without_instance_or_worker_does_nothing(
+        self, non_autoscaling_worker: PosixInstanceBuildWorker
+    ) -> None:
+        # GIVEN
+        worker = non_autoscaling_worker
+        worker.instance_id = None
+        worker.worker_id = None
+        with (
+            patch.object(worker.ec2_client, "terminate_instances") as mock_terminate,
+            patch.object(worker.deadline_client, "get_worker") as mock_get_worker,
+            patch.object(worker.deadline_client, "update_worker") as mock_update_worker,
+            patch.object(worker.deadline_client, "delete_worker") as mock_delete_worker,
+        ):
+            # WHEN
+            worker.stop()
+
+        # THEN
+        mock_terminate.assert_not_called()
+        mock_get_worker.assert_not_called()
+        mock_update_worker.assert_not_called()
+        mock_delete_worker.assert_not_called()
 
     class TestSendCommand:
         def test_sends_command(self, worker: PosixInstanceBuildWorker) -> None:
@@ -916,6 +1381,211 @@ class TestSessionRuntimePassthrough:
         with pytest.raises(ValueError, match="Invalid session_runtime"):
             posix_worker.configure_worker_command(config_invalid)
 
+    def test_windows_userdata_installs_default_python(
+        self, windows_worker: WindowsInstanceBuildWorker
+    ) -> None:
+        userdata = windows_worker.userdata(None)
+
+        assert "https://www.python.org/ftp/python/3.13.17/python-3.13.17-amd64.exe" in userdata
+        assert '-Algorithm "SHA256"' in userdata
+        assert (
+            '$expectedHash="5da012101ba2e17113a9a1cd901e9ce1441086f2b7ecb5de06ec94163899a190"'
+            in userdata
+        )
+
+    def test_windows_userdata_installs_selected_python(
+        self, windows_worker: WindowsInstanceBuildWorker
+    ) -> None:
+        windows_worker.configuration = dataclasses.replace(
+            windows_worker.configuration, worker_python="3.14.10"
+        )
+
+        userdata = windows_worker.userdata(None)
+
+        assert "https://www.python.org/ftp/python/3.14.10/python-3.14.10-amd64.exe" in userdata
+        assert 'Start-Process -FilePath "C:\\python-3.14.10-amd64.exe"' in userdata
+        assert '-Algorithm "SHA256"' in userdata
+        assert (
+            '$expectedHash="92480239264744fe0386a1bd8275786fefa126e3129e56a68e22b52c73329965"'
+            in userdata
+        )
+        assert "3.13.17" not in userdata
+
+    @pytest.mark.parametrize(
+        "selected", ["3.10.11", "3.11.9", "3.12.10", "3.13.17", "3.14.10", "3.15.2"]
+    )
+    def test_windows_userdata_installs_each_listed_python(
+        self, windows_worker: WindowsInstanceBuildWorker, selected: str
+    ) -> None:
+        windows_worker.configuration = dataclasses.replace(
+            windows_worker.configuration, worker_python=selected
+        )
+
+        userdata = windows_worker.userdata(None)
+
+        installer = f"python-{selected}-amd64.exe"
+        assert f"https://www.python.org/ftp/python/{selected}/{installer}" in userdata
+        expected_hash = WindowsInstanceBuildWorker.PYTHON_INSTALLERS[selected]
+        assert f'$expectedHash="{expected_hash}"' in userdata
+
+    def test_windows_userdata_uses_pinned_hash_without_asking_python_org(
+        self, windows_worker: WindowsInstanceBuildWorker
+    ) -> None:
+        windows_worker.configuration = dataclasses.replace(
+            windows_worker.configuration, worker_python="3.14.10"
+        )
+
+        with patch.object(mod, "_python_org_get", side_effect=AssertionError("no lookup")):
+            userdata = windows_worker.userdata(None)
+
+        assert "python-3.14.10-amd64.exe" in userdata
+
+    @pytest.mark.parametrize(
+        "selected", ["python3.14", "3.14.10; calc.exe", "3", "3.14.10.1", "4.0", " 3.14"]
+    )
+    def test_windows_userdata_rejects_python_that_is_not_a_version(
+        self, windows_worker: WindowsInstanceBuildWorker, selected: str
+    ) -> None:
+        windows_worker.configuration = dataclasses.replace(
+            windows_worker.configuration, worker_python=selected
+        )
+
+        no_lookup = patch.object(mod, "_python_org_get", side_effect=AssertionError("no lookup"))
+        with no_lookup, pytest.raises(ValueError, match="must be a CPython version"):
+            windows_worker.userdata(None)
+
+
+def _python_org_release(version: str, release_id: int) -> dict[str, Any]:
+    return {
+        "name": f"Python {version}",
+        "resource_uri": f"https://www.python.org/api/v2/downloads/release/{release_id}/",
+        "pre_release": False,
+    }
+
+
+def _python_org_installer(version: str, sha256: str = "", md5: str = "") -> dict[str, Any]:
+    return {
+        "url": f"https://www.python.org/ftp/python/{version}/python-{version}-amd64.exe",
+        "sha256_sum": sha256,
+        "md5_sum": md5,
+    }
+
+
+class TestWindowsPythonResolution:
+    """WindowsInstanceBuildWorker resolves versions outside PYTHON_INSTALLERS through python.org."""
+
+    SHA = "a" * 64
+    MD5 = "b" * 32
+
+    @pytest.fixture
+    def windows_worker(self) -> WindowsInstanceBuildWorker:
+        # Resolution and userdata only read the configuration, so the AWS clients are never used.
+        return WindowsInstanceBuildWorker(
+            subnet_id="subnet-123",
+            security_group_id="sg-123",
+            instance_profile_name="profile",
+            bootstrap_bucket_name="bucket",
+            s3_client=MagicMock(),
+            ec2_client=MagicMock(),
+            ssm_client=MagicMock(),
+            deadline_client=MagicMock(),
+            configuration=DeadlineWorkerConfiguration(
+                farm_id="farm-123",
+                fleet=Fleet(id="fleet-123", farm=Farm(id="farm-123")),
+                region="us-west-2",
+                allow_shutdown=False,
+                worker_agent_install=PipInstall(
+                    requirement_specifiers=["deadline-cloud-worker-agent"]
+                ),
+            ),
+            instance_type="t3.micro",
+            instance_shutdown_behavior="terminate",
+        )
+
+    @pytest.fixture
+    def python_org(self) -> Generator[dict[str, Any], None, None]:
+        """A fake python.org downloads API: release listing plus per-release files."""
+        api: dict[str, Any] = {
+            "releases": [
+                _python_org_release("3.10.19", 1),
+                _python_org_release("3.10.11", 2),
+                _python_org_release("3.10.4", 3),
+                _python_org_release("3.14.11", 4),
+                {**_python_org_release("3.14.12", 5), "pre_release": True},
+                _python_org_release("3.13.18", 6),
+            ],
+            "files": {
+                "1": [],  # security-only release: source tarballs only
+                "2": [_python_org_installer("3.10.11", sha256=self.SHA)],
+                "3": [_python_org_installer("3.10.4", md5=self.MD5)],
+                "4": [_python_org_installer("3.14.11", sha256=self.SHA)],
+                "5": [_python_org_installer("3.14.12", sha256=self.SHA)],
+                "6": [_python_org_installer("3.13.18")],
+            },
+        }
+
+        def get(path: str) -> Any:
+            if path.startswith("release_file/?release="):
+                return api["files"][path.split("=", 1)[1]]
+            releases = api["releases"]
+            if "name=" in path:
+                name = path.split("name=", 1)[1].split("&", 1)[0].replace("%20", " ")
+                return [r for r in releases if r["name"] == name]
+            return releases
+
+        with patch.object(mod, "_python_org_get", side_effect=get):
+            yield api
+
+    def _installer(self, worker: Any, selected: str) -> tuple[str, str, str]:
+        worker.configuration = dataclasses.replace(worker.configuration, worker_python=selected)
+        return worker._python_installer()
+
+    def test_minor_line_resolves_to_newest_release_with_an_installer(
+        self, python_org: dict[str, Any], windows_worker: Any
+    ) -> None:
+        # 3.10.19 is source-only, so the newest installable 3.10 is the pinned 3.10.11.
+        assert self._installer(windows_worker, "3.10") == (
+            "3.10.11",
+            "SHA256",
+            WindowsInstanceBuildWorker.PYTHON_INSTALLERS["3.10.11"],
+        )
+
+    def test_minor_line_skips_pre_releases(
+        self, python_org: dict[str, Any], windows_worker: Any
+    ) -> None:
+        assert self._installer(windows_worker, "3.14") == ("3.14.11", "SHA256", self.SHA)
+
+    def test_unpinned_exact_release_uses_python_org_sha256(
+        self, python_org: dict[str, Any], windows_worker: Any
+    ) -> None:
+        assert self._installer(windows_worker, "3.14.11") == ("3.14.11", "SHA256", self.SHA)
+
+    def test_release_with_only_md5_is_verified_with_md5(
+        self, python_org: dict[str, Any], windows_worker: Any
+    ) -> None:
+        windows_worker.configuration = dataclasses.replace(
+            windows_worker.configuration, worker_python="3.10.4"
+        )
+
+        userdata = windows_worker.userdata(None)
+
+        assert "https://www.python.org/ftp/python/3.10.4/python-3.10.4-amd64.exe" in userdata
+        assert '-Algorithm "MD5"' in userdata
+        assert f'$expectedHash="{self.MD5}"' in userdata
+
+    @pytest.mark.parametrize("selected", ["3.16", "3.16.0", "3.10.19"])
+    def test_version_without_a_windows_installer_is_rejected(
+        self, python_org: dict[str, Any], windows_worker: Any, selected: str
+    ) -> None:
+        with pytest.raises(ValueError, match="has no Windows amd64 installer"):
+            self._installer(windows_worker, selected)
+
+    def test_installer_without_a_published_hash_is_rejected(
+        self, python_org: dict[str, Any], windows_worker: Any
+    ) -> None:
+        with pytest.raises(RuntimeError, match="no usable hash"):
+            self._installer(windows_worker, "3.13.18")
+
 
 class TestLocalMacWorker:
     """Covers the host-sharing hazards specific to running the agent on the test host.
@@ -948,6 +1618,36 @@ class TestLocalMacWorker:
     @staticmethod
     def _commands(send_command: MagicMock) -> list[str]:
         return [c.args[0] if c.args else c.kwargs["command"] for c in send_command.call_args_list]
+
+    def test_install_agent_builds_venv_with_system_python_by_default(self, mac_worker: Any) -> None:
+        with patch.object(mac_worker, "_run") as run:
+            mac_worker._install_agent()
+
+        command = run.call_args.args[1]
+        assert f"/usr/bin/python3 -m venv {mac_worker.venv_path}" in command
+
+    def test_install_agent_builds_venv_with_selected_python(self, mac_worker: Any) -> None:
+        selected = "/Library/Frameworks/Python.framework/Versions/3.13/bin/python3"
+        mac_worker.configuration = dataclasses.replace(
+            mac_worker.configuration, worker_python=selected
+        )
+        with patch.object(mac_worker, "_run") as run:
+            mac_worker._install_agent()
+
+        command = run.call_args.args[1]
+        assert f"{selected} -m venv {mac_worker.venv_path}" in command
+        assert "/usr/bin/python3 -m venv" not in command
+
+    def test_install_agent_quotes_selected_python(self, mac_worker: Any) -> None:
+        mac_worker.configuration = dataclasses.replace(
+            mac_worker.configuration, worker_python="/opt/my python/bin/python3"
+        )
+        with patch.object(mac_worker, "_run") as run:
+            mac_worker._install_agent()
+
+        assert (
+            f"'/opt/my python/bin/python3' -m venv {mac_worker.venv_path}" in run.call_args.args[1]
+        )
 
     def test_installer_runs_before_job_users_are_created(self, mac_worker: Any) -> None:
         """The installer creates the shared job group that the job users are added to."""
