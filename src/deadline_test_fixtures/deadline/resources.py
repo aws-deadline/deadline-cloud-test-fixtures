@@ -1397,7 +1397,8 @@ class CloudWatchLogs:
             expected_pattern = re.compile(expected_pattern)
 
         full_session_log = "\n".join(le.message for le in self.logs)
-        assert expected_pattern.search(full_session_log), failure_msg
+        if not expected_pattern.search(full_session_log):
+            raise AssertionError(failure_msg)
 
     def assert_pattern_not_in_log(
         self,
@@ -1427,7 +1428,8 @@ class CloudWatchLogs:
 
         full_session_log = "\n".join(le.message for le in self.logs)
 
-        assert expected_pattern.search(full_session_log) is None, failure_msg
+        if expected_pattern.search(full_session_log) is not None:
+            raise AssertionError(failure_msg)
 
 
 @dataclass
