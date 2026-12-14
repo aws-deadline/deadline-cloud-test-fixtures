@@ -273,7 +273,8 @@ class EC2InstanceWorker(DeadlineWorker):
         self._launch_instance(s3_files=s3_files)
 
         success, status_message = self._wait_until_userdata_finishes()
-        assert success, f"Userdata failed:\n{status_message}"
+        if not success:
+            raise AssertionError(f"Userdata failed:\n{status_message}")
 
         self._setup_worker_agent()
 
