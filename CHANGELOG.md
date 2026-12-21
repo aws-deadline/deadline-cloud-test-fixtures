@@ -1,3 +1,7 @@
+## 0.18.27 (2026-12-21)
+
+### Bug Fixes
+* Windows test workers now install Python 3.13.17 by default instead of 3.13.15. This version includes the security fixes from Python 3.13.16 and 3.13.17, among them fixes for CVE-2026-19445 and CVE-2026-19553 and an updated bundled pip and certifi CA bundle. You can still pick a specific version with the `worker_python` setting. (#344)
 ## 0.18.26 (2026-11-10)
 
 ### Features
